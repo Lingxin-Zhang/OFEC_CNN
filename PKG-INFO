@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: ofec
+Version: 0.1.0
+Summary: OFEC codec research implementation (eBCH + HIHO iBDD pipeline decoder)
+Requires-Dist: numpy
+Requires-Dist: galois
+Requires-Dist: torch
+Provides-Extra: test
+Requires-Dist: pytest; extra == "test"

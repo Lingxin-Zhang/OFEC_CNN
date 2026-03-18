@@ -1,0 +1,12 @@
+name: ofec-dev
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - numpy
+  - pytest
+  - pip:
+      - galois
+      - torch
+      - -e .
