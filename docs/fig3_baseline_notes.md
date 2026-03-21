@@ -283,7 +283,56 @@ python scripts\reproduce_fig3_baseline.py --snr-min 13.5 --snr-max 14.3 --snr-st
 
 ```powershell
 cd D:\PKU\OFEC\project
-python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.05 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.05 --h 5 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
 
-python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 14.3 --snr-max 14.3 --snr-step 0.05 --h 2 --min-post-errors 2000 --max-blocks 60000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h2_1385_1430 --no-plot --output-dir ofec-0.1.0\results\fig3_baseline
+```
+
+## 输出目录说明
+
+- `--output-dir` 默认值是 `results/fig3_baseline`。
+- 这个路径是相对“当前工作目录”解析的，不是相对脚本文件 `reproduce_fig3_baseline.py` 解析的。
+- 因此，同一条脚本命令，如果你从不同目录启动，结果会写到不同位置。
+
+例 1：当前目录是 `D:\PKU\OFEC\project\ofec-0.1.0`
+
+```powershell
+python scripts\reproduce_fig3_baseline.py --tag demo --no-plot
+```
+
+默认输出目录会是：
+
+```text
+D:\PKU\OFEC\project\ofec-0.1.0\results\fig3_baseline\时间标签_demo\
+```
+
+例 2：当前目录是 `D:\PKU\OFEC\project`
+
+```powershell
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --tag demo --no-plot
+```
+
+默认输出目录会是：
+
+```text
+D:\PKU\OFEC\project\results\fig3_baseline\时间标签_demo\
+```
+
+如果你希望无论从哪里启动，都统一写到 `ofec-0.1.0\results\fig3_baseline`，建议显式传入：
+
+```powershell
+--output-dir ofec-0.1.0\results\fig3_baseline
+```
+
+例如从 `D:\PKU\OFEC\project` 启动：
+
+```powershell
+cd D:\PKU\OFEC\project
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h10_1370_1430 --no-plot --output-dir ofec-0.1.0\results\fig3_baseline
+```
+
+这时结果会写到：
+
+```text
+D:\PKU\OFEC\project\ofec-0.1.0\results\fig3_baseline\时间标签_h10_1370_1430\
 ```
