@@ -112,6 +112,88 @@ pip install -e .
 pip install -e ".[test]"
 ```
 
+## Fig. 3 基线复现
+
+当前仓库已经提供了一个专门的脚本，用于复现论文图 3 中与 `CNN` 无关的两条基线曲线：
+
+- `pre-FEC`
+- `No SPR`
+
+对应脚本：
+
+```bash
+scripts/reproduce_fig3_baseline.py
+```
+
+这个脚本当前支持：
+
+- 固定 `H` 的窗口式硬判决 iBDD 仿真
+- `SNR` 范围扫描或显式列表扫描
+- 每个 `SNR` 点按 `min_post_errors` / `max_blocks` 停止
+- batch 级 checkpoint
+- `--resume` 断点续跑
+- 外层 `SNR` 进度条与内层单点进度条
+- 每个 `SNR` 点单独落盘 `csv/json`
+- 运行结束后输出总表 `fig3_baseline.csv/json`
+
+### 直接运行
+
+如果当前目录是项目根目录 `ofec-0.1.0`：
+
+```powershell
+python scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h10_1370_1430 --no-plot
+```
+
+如果当前目录是上一层 `project`：
+
+```powershell
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h10_1370_1430 --no-plot --output-dir ofec-0.1.0\results\fig3_baseline
+```
+
+### 输出文件
+
+每次运行会在输出目录下创建一个带时间标签的子目录，典型文件包括：
+
+- `checkpoint.json`
+- `checkpoint.state.pkl`
+- `fig3_baseline.csv`
+- `fig3_baseline.json`
+- `fig3_baseline.png`
+- `per_snr/snr_*.csv`
+- `per_snr/snr_*.json`
+
+其中：
+
+- `checkpoint.state.pkl` 是中间状态文件，仅用于断点续跑
+- 该文件体积可能很大，不应提交到 Git
+- 仓库当前已经通过 `.gitignore` 忽略 `*.pkl`
+
+### 从已有 JSON 重新画图
+
+如果只想基于已有结果重新生成图片，可以使用：
+
+```powershell
+python scripts\plot_fig3_baseline_json.py results\fig3_baseline\20260322_0134_h2_err2000_max30000_dense_13p5_14p3_step0p05\fig3_baseline.json
+```
+
+### 输出目录注意事项
+
+`--output-dir` 的路径是相对“当前工作目录”解析的，不是相对脚本文件解析的。
+
+例如：
+
+- 在 `D:\PKU\OFEC\project\ofec-0.1.0` 下运行  
+  默认输出到 `D:\PKU\OFEC\project\ofec-0.1.0\results\fig3_baseline\...`
+
+- 在 `D:\PKU\OFEC\project` 下运行  
+  默认输出到 `D:\PKU\OFEC\project\results\fig3_baseline\...`
+
+如果希望统一写入项目目录下的结果，建议显式传入：
+
+```powershell
+--output-dir ofec-0.1.0\results\fig3_baseline
+```
+
 ## 核心概念
 
 ### OFEC 编码结构
