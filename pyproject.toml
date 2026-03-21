@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ofec"
 version = "0.1.0"
 description = "OFEC codec research implementation (eBCH + HIHO iBDD pipeline decoder)"
-dependencies = ["numpy", "galois", "torch"]
+dependencies = ["numpy", "galois", "torch", "matplotlib"]
 
 [project.optional-dependencies]
 test = ["pytest"]

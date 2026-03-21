@@ -2,3 +2,4 @@ numpy
 galois
 torch
 pytest
+matplotlib
