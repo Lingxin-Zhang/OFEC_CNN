@@ -5,12 +5,39 @@ import argparse
 import csv
 import json
 import pickle
+import sys
 import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+
+
+class NullProgress:
+    """在关闭进度条时提供与 tqdm 兼容的空对象。"""
+
+    def update(self, value: int) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+_TQDM_WARNING_EMITTED = False
+
+
+def ensure_project_root_on_sys_path(script_path: str | Path) -> None:
+    """直接按脚本路径运行时，把项目根目录加入 sys.path，保证可以导入 ofec 包。"""
+    script_file = Path(script_path).resolve()
+    repo_root = script_file.parent.parent
+    if (repo_root / "ofec").exists():
+        repo_root_str = str(repo_root)
+        if repo_root_str not in sys.path:
+            sys.path.insert(0, repo_root_str)
+
+
+ensure_project_root_on_sys_path(__file__)
 
 
 def build_plot_ticks() -> tuple[list[float], list[float]]:
@@ -109,6 +136,7 @@ def simulate_batch(
     num_blocks: int,
     rng: np.random.Generator,
     tx_queue: deque[np.ndarray],
+    block_progress_callback=None,
 ) -> dict[str, int | float]:
     """在持续状态下处理一个批次的新块，并只统计该批次新增的 pre/post-FEC 误码。"""
     batch_start = time.perf_counter()
@@ -135,6 +163,8 @@ def simulate_batch(
             tx_truth_block = tx_queue.popleft()
             post_fec_errors += int(np.sum(result.output_block ^ tx_truth_block))
             emitted_blocks += 1
+        if block_progress_callback is not None:
+            block_progress_callback(1)
     decode_sec = time.perf_counter() - decode_start
 
     total_bits = sum(block.size for block in tx_blocks)
@@ -311,6 +341,7 @@ def simulate_snr_point(
     seed: int = 42,
     initial_runtime_state: dict[str, object] | None = None,
     progress_callback=None,
+    point_progress=None,
 ) -> dict[str, int | float | str]:
     """分批累计一个 SNR 点的 BER 统计，并在达到停止条件时返回结果。"""
     window_blocks = required_window_blocks(h)
@@ -359,6 +390,9 @@ def simulate_snr_point(
         batch_elapsed_sec = float(counters.get("batch_elapsed_sec", 0.0))
         prior_elapsed_sec = float(counters.get("elapsed_sec", 0.0))
 
+    if point_progress is not None and total_blocks > 0:
+        point_progress.update(total_blocks)
+
     while total_blocks < max_blocks:
         current_blocks = min(batch_blocks, max_blocks - total_blocks)
         batch_result = simulate_batch(
@@ -368,6 +402,7 @@ def simulate_snr_point(
             num_blocks=current_blocks,
             rng=rng,
             tx_queue=tx_queue,
+            block_progress_callback=point_progress.update if point_progress is not None else None,
         )
         total_blocks += int(batch_result["blocks"])
         emitted_blocks += int(batch_result["emitted_blocks"])
@@ -418,15 +453,6 @@ def simulate_snr_point(
             stop_reason = "target_errors_reached"
             break
 
-        if total_bits > 0:
-            observed_post_ber = post_fec_errors / total_bits
-            if post_fec_errors == 0 and total_bits >= int(np.ceil(1.0 / target_post_ber)):
-                stop_reason = "target_ber_reached_without_errors"
-                break
-            if 0 < observed_post_ber <= target_post_ber and post_fec_errors >= max(1, min_post_errors // 2):
-                stop_reason = "target_ber_reached"
-                break
-
     flush_result = flush_decoder(decoder, tx_queue)
     post_fec_errors += int(flush_result["flush_post_fec_errors"])
     flush_sec = float(flush_result["flush_sec"])
@@ -442,6 +468,8 @@ def simulate_snr_point(
     post_fec_ber = post_fec_errors / total_bits if total_bits else 0.0
     elapsed_sec = prior_elapsed_sec + (time.perf_counter() - point_start)
     avg_sec_per_input_block = elapsed_sec / total_blocks if total_blocks else 0.0
+    if point_progress is not None:
+        point_progress.close()
 
     return {
         "snr_db": float(snr_db),
@@ -488,6 +516,52 @@ def write_json(rows: list[dict[str, int | float | str]], out_path: Path, metadat
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"metadata": metadata, "results": rows}
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def format_snr_slug(snr_db: float) -> str:
+    """把 SNR 数值转换成适合文件名的短标签。"""
+    return str(snr_db).replace("-", "m").replace(".", "p")
+
+
+def write_single_snr_result(
+    row: dict[str, int | float | str],
+    output_dir: Path,
+    metadata: dict[str, object],
+) -> tuple[Path, Path]:
+    """每个 SNR 点完成后单独写出一份 csv/json，防止长跑中断后总结果难以查看。"""
+    per_snr_dir = output_dir / "per_snr"
+    per_snr_dir.mkdir(parents=True, exist_ok=True)
+    slug = format_snr_slug(float(row["snr_db"]))
+    csv_path = per_snr_dir / f"snr_{slug}.csv"
+    json_path = per_snr_dir / f"snr_{slug}.json"
+    write_csv([row], csv_path)
+    write_json([row], json_path, metadata=metadata)
+    return csv_path, json_path
+
+
+def create_progress(
+    *,
+    total: int,
+    desc: str,
+    position: int,
+    leave: bool,
+    enabled: bool,
+):
+    """根据开关创建 tqdm 进度条，或返回空进度对象。"""
+    if not enabled:
+        return NullProgress()
+
+    global _TQDM_WARNING_EMITTED
+
+    try:
+        from tqdm.auto import tqdm
+    except ModuleNotFoundError:
+        if not _TQDM_WARNING_EMITTED:
+            print("Progress disabled: tqdm is not installed in the current Python environment.")
+            _TQDM_WARNING_EMITTED = True
+        return NullProgress()
+
+    return tqdm(total=total, desc=desc, position=position, leave=leave, dynamic_ncols=True)
 
 
 def write_plot(rows: list[dict[str, float | int | str]], out_path: Path) -> None:
@@ -560,7 +634,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--snr-max", type=float, default=15.0)
     parser.add_argument("--snr-step", type=float, default=0.1)
     parser.add_argument("--h", type=int, default=1, help="Hard-decision decoding iterations; baseline uses H=1")
-    parser.add_argument("--target-post-ber", type=float, default=1e-5)
+    parser.add_argument("--target-post-ber", type=float, default=1e-9)
     parser.add_argument("--min-post-errors", type=int, default=20)
     parser.add_argument("--max-blocks", type=int, default=256)
     parser.add_argument("--batch-blocks", type=int, default=64)
@@ -569,9 +643,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tag", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--resume-dir", type=str, default="")
+    parser.add_argument("--progress", dest="progress", action="store_true")
+    parser.add_argument("--no-progress", dest="progress", action="store_false")
     parser.add_argument("--plot", dest="plot", action="store_true")
     parser.add_argument("--no-plot", dest="plot", action="store_false")
-    parser.set_defaults(plot=True)
+    parser.set_defaults(plot=True, progress=True)
     return parser.parse_args()
 
 
@@ -616,6 +692,15 @@ def run_sweep(
         f"{'Elapsed(s)':>10}  {'Sec/3552b':>10}  {'Stop':>28}"
     )
     print("-" * 116)
+    outer_progress = create_progress(
+        total=len(snr_list),
+        desc="SNR sweep",
+        position=0,
+        leave=True,
+        enabled=getattr(args, "progress", True),
+    )
+    if start_index > 0:
+        outer_progress.update(start_index)
 
     for idx in range(start_index, len(snr_list)):
         snr_db = snr_list[idx]
@@ -629,6 +714,13 @@ def run_sweep(
                 next_snr_index=idx,
             )
 
+        point_progress = create_progress(
+            total=args.max_blocks,
+            desc=f"SNR {snr_db:.1f} dB",
+            position=1,
+            leave=False,
+            enabled=getattr(args, "progress", True),
+        )
         row = simulate_snr_point(
             snr_db=snr_db,
             batch_blocks=args.batch_blocks,
@@ -639,11 +731,13 @@ def run_sweep(
             seed=args.seed + idx,
             initial_runtime_state=resume_current_point["runtime_state"] if resume_current_point is not None else None,
             progress_callback=progress_callback,
+            point_progress=point_progress,
         )
         rows.append(row)
         resume_current_point = None
         write_csv(rows, csv_path)
         write_json(rows, json_path, metadata=vars(args))
+        write_single_snr_result(row=row, output_dir=output_dir, metadata=vars(args))
         write_checkpoint(
             checkpoint_path=checkpoint_path,
             metadata=metadata,
@@ -651,6 +745,7 @@ def run_sweep(
             current_point=None,
             next_snr_index=idx + 1,
         )
+        outer_progress.update(1)
         timing_summary = (
             f"{float(row['codec_init_sec']):.2f}/"
             f"{float(row['tx_gen_sec']):.2f}/"
@@ -671,6 +766,7 @@ def run_sweep(
             f"{'':>28}"
         )
 
+    outer_progress.close()
     return rows
 
 

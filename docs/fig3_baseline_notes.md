@@ -93,6 +93,94 @@
 - Monte Carlo 统计噪声
 - 还是 SNR 定义不一致
 
+## 脚本参数说明
+
+`scripts/reproduce_fig3_baseline.py` 当前支持下面这些可选参数。
+
+### SNR 扫描相关
+
+- `--snr-list`
+  直接指定一组要跑的 SNR 点，格式是逗号分隔的字符串，例如 `13.5,13.8,14.0`。如果传了这个参数，脚本会优先使用这组离散点，不再使用 `--snr-min/--snr-max/--snr-step` 生成范围。
+
+- `--snr-min`
+  SNR 扫描起点，单位是 `dB`。当 `--snr-list` 为空时，脚本会从这个值开始生成扫描点。
+
+- `--snr-max`
+  SNR 扫描终点，单位是 `dB`。当 `--snr-list` 为空时，脚本会一直生成到这个值为止。
+
+- `--snr-step`
+  相邻两个 SNR 点之间的步长，单位是 `dB`。例如 `--snr-min 13.5 --snr-max 15.0 --snr-step 0.1` 会生成 `13.5, 13.6, ..., 15.0`。
+
+### 解码与实验条件相关
+
+- `--h`
+  iBDD 的硬判决迭代次数 `H`。这个参数会直接影响窗口大小、译码深度和运行时间。当前你复现论文 `No SPR` 基线时，最常用的是 `H=1`；如果设成 `H=5`，窗口更长、warm-up 更慢，但纠错能力也可能更强。
+
+- `--target-post-ber`
+  目标 `post-FEC BER` 阈值。当前脚本里这个参数主要作为实验目标记录保存在结果文件中，便于后续回看命令设置。
+  现在脚本已经不再使用它触发提前停止。也就是说，单个 SNR 点是否停止，当前只由以下两类条件决定：
+  1. 是否已经累计到足够多的 `post-FEC` 错误，即 `min_post_errors`
+  2. 是否已经达到块数上限，即 `max_blocks`
+
+- `--min-post-errors`
+  每个 SNR 点至少希望累计到多少个 `post-FEC` 错误。这个参数决定了 BER 估计的统计精度。
+  数值越大，统计越稳，但运行越慢。
+  例如：
+  - `20` 只适合快速看趋势
+  - `200` 已经比前者稳定很多
+  - `500` 或 `2000` 更适合认真看曲线形状
+
+- `--max-blocks`
+  每个 SNR 点最多处理多少个输入块。这里一个输入块是 `3552 bit` 信息块，对应一个 `4096 bit` 编码输出块。
+  这个参数是一个“兜底上限”，防止某些点跑太久。如果在达到 `min_post_errors` 之前就先到达这个上限，脚本会因为块数上限而停止。
+
+- `--batch-blocks`
+  每一轮内部循环里一次处理多少个输入块。这个参数只影响“分几批处理”，不改变同一个 SNR 点内 encoder/decoder 的连续流式状态。
+  一般来说：
+  - 设小一点，更适合频繁写 checkpoint
+  - 设大一点，循环次数更少，控制开销更低
+
+- `--seed`
+  随机种子。脚本会用它初始化随机数生成器，从而尽量保证重复运行时结果可复现。不同 SNR 点内部会在这个基础上再做简单偏移，所以每个点不会完全复用同一组随机序列。
+
+### 输出与目录相关
+
+- `--output-dir`
+  正常新开一轮实验时，结果根目录写到哪里。默认是 `results/fig3_baseline`。脚本会在这个目录下再自动创建带时间戳和标签的子目录。
+
+- `--tag`
+  给本次运行结果目录加一个可读标签，方便区分不同实验。例如传 `--tag dense_err200_max5000`，最终目录会变成类似 `results/fig3_baseline/20260321_1724_dense_err200_max5000/`。
+
+### 断点续跑相关
+
+- `--resume`
+  启用断点续跑模式。启用后，脚本不会新建时间标签目录，而是直接读取已有目录中的 `checkpoint.json` 和已完成结果，继续后面的扫描。
+
+- `--resume-dir`
+  指定要续跑的已有结果目录。这个目录里通常应该已经有：
+  - `checkpoint.json`
+  - 已完成的 `fig3_baseline.csv/json`
+  如果参数与 checkpoint 里记录的实验参数不一致，脚本会直接报错，避免把两组不同实验混在一起。
+
+### 绘图相关
+
+- `--plot`
+  运行结束后自动生成 `fig3_baseline.png`。这是默认行为。
+
+- `--no-plot`
+  运行结束后不画图，只保留 `CSV/JSON` 数据。这个选项适合：
+  - 本地先快速出数据
+  - 仿真环境里没有 `matplotlib`
+  - 想等数据全部跑完后再单独补图
+
+## 参数之间的常见关系
+
+- 如果你传了 `--snr-list`，那么 `--snr-min/--snr-max/--snr-step` 基本就不再起作用。
+- `--min-post-errors` 越大，统计越稳，但每个点会更慢。
+- `--max-blocks` 只是上限，不代表一定会跑到这么多块。
+- 当前脚本已经禁用了 `target_post_ber` 相关的提前停止逻辑，因此它不会再直接影响停止时机。
+- `--h` 变大后，窗口更深，早期边界效应更明显，所以停止条件需要更谨慎设置。
+
 ## 测试与运行命令
 
 当前这套图 3 基线复现代码，可以使用下面这些命令进行验证和复现。
@@ -138,4 +226,64 @@ write_plot(payload['results'], base / 'fig3_baseline.png')
 
 ```powershell
 .conda\envs\ofec-dev\python.exe scripts\reproduce_fig3_baseline.py --h 1 --snr-min 13.5 --snr-max 15.0 --snr-step 0.1 --target-post-ber 1e-5 --min-post-errors 200 --max-blocks 5000 --batch-blocks 4 --seed 42 --resume --resume-dir results\fig3_baseline\20260321_1724_dense_err200_max5000 --no-plot
+```
+
+python reproduce_fig3_baseline.py --snr-list 13.5,14.0,14.3 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_sparse_13p5_14p0_14p3 --no-plot
+
+## 直接可运行的常用命令
+
+如果你当前工作目录是 `D:\PKU\OFEC\project\ofec-0.1.0`，把已有 JSON 画成图：
+
+```powershell
+python scripts\plot_fig3_baseline_json.py results\fig3_baseline\20260322_0134_h2_err2000_max30000_dense_13p5_14p3_step0p05\fig3_baseline.json
+```
+
+如果你当前工作目录是 `D:\PKU\OFEC\project`，把已有 JSON 画成图：
+
+```powershell
+python ofec-0.1.0\scripts\plot_fig3_baseline_json.py ofec-0.1.0\results\fig3_baseline\20260322_0134_h2_err2000_max30000_dense_13p5_14p3_step0p05\fig3_baseline.json
+```
+
+如果你当前工作目录是 `D:\PKU\OFEC\project\ofec-0.1.0`，直接运行仿真脚本：
+
+```powershell
+python scripts\reproduce_fig3_baseline.py --snr-min 13.5 --snr-max 14.3 --snr-step 0.05 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+```
+
+如果你当前工作目录是 `D:\PKU\OFEC\project`，直接运行仿真脚本：
+
+```powershell
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.5 --snr-max 14.3 --snr-step 0.05 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+```
+
+### 带 `cd` 的完整命令
+
+先切到 `D:\PKU\OFEC\project\ofec-0.1.0`，再把已有 JSON 画成图：
+
+```powershell
+cd D:\PKU\OFEC\project\ofec-0.1.0
+python scripts\plot_fig3_baseline_json.py results\fig3_baseline\20260322_0134_h2_err2000_max30000_dense_13p5_14p3_step0p05\fig3_baseline.json
+```
+
+先切到 `D:\PKU\OFEC\project`，再把已有 JSON 画成图：
+
+```powershell
+cd D:\PKU\OFEC\project
+python ofec-0.1.0\scripts\plot_fig3_baseline_json.py ofec-0.1.0\results\fig3_baseline\20260322_0134_h2_err2000_max30000_dense_13p5_14p3_step0p05\fig3_baseline.json
+```
+
+先切到 `D:\PKU\OFEC\project\ofec-0.1.0`，再直接运行仿真脚本：
+
+```powershell
+cd D:\PKU\OFEC\project\ofec-0.1.0
+python scripts\reproduce_fig3_baseline.py --snr-min 13.5 --snr-max 14.3 --snr-step 0.05 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+```
+
+先切到 `D:\PKU\OFEC\project`，再直接运行仿真脚本：
+
+```powershell
+cd D:\PKU\OFEC\project
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.05 --h 2 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
+
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 14.3 --snr-max 14.3 --snr-step 0.05 --h 2 --min-post-errors 2000 --max-blocks 60000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
 ```

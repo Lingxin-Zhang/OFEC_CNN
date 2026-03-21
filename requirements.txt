@@ -3,3 +3,4 @@ galois
 torch
 pytest
 matplotlib
+tqdm

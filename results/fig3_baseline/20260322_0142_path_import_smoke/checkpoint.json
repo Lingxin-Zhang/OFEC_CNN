@@ -1,0 +1,44 @@
+{
+  "metadata": {
+    "snr_list": "",
+    "snr_min": 13.5,
+    "snr_max": 13.5,
+    "snr_step": 0.05,
+    "h": 2,
+    "target_post_ber": 1e-08,
+    "min_post_errors": 20,
+    "max_blocks": 64,
+    "batch_blocks": 64,
+    "seed": 42
+  },
+  "completed_results": [
+    {
+      "snr_db": 13.5,
+      "h": 2,
+      "batch_blocks": 64,
+      "max_blocks": 64,
+      "window_blocks": 21,
+      "total_blocks": 64,
+      "emitted_blocks": 44,
+      "flush_blocks": 20,
+      "total_bits": 262144,
+      "pre_fec_errors": 3441,
+      "post_fec_errors": 2869,
+      "pre_fec_ber": 0.013126373291015625,
+      "post_fec_ber": 0.010944366455078125,
+      "elapsed_sec": 34.55644320001011,
+      "avg_sec_per_input_block_3552bits": 0.5399444250001579,
+      "codec_init_sec": 6.018681099987589,
+      "tx_gen_sec": 0.9484854000038467,
+      "channel_sec": 0.07514780000201426,
+      "decode_sec": 27.168974000000162,
+      "flush_sec": 0.2472898999985773,
+      "batch_elapsed_sec": 28.19309390001581,
+      "target_post_ber": 1e-08,
+      "min_post_errors": 20,
+      "stop_reason": "target_errors_reached"
+    }
+  ],
+  "current_point": null,
+  "next_snr_index": 1
+}

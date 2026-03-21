@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "snr_list": "",
+    "snr_min": 13.5,
+    "snr_max": 14.1,
+    "snr_step": 0.05,
+    "h": 5,
+    "target_post_ber": 1e-08,
+    "min_post_errors": 2000,
+    "max_blocks": 30000,
+    "batch_blocks": 64,
+    "seed": 42,
+    "output_dir": "results/fig3_baseline",
+    "tag": "h2_err2000_max30000_dense_13p5_14p3_step0p05",
+    "resume": false,
+    "resume_dir": "",
+    "progress": true,
+    "plot": false
+  },
+  "results": [
+    {
+      "snr_db": 13.8,
+      "h": 5,
+      "batch_blocks": 64,
+      "max_blocks": 30000,
+      "window_blocks": 51,
+      "total_blocks": 192,
+      "emitted_blocks": 142,
+      "flush_blocks": 50,
+      "total_bits": 786432,
+      "pre_fec_errors": 8401,
+      "post_fec_errors": 3232,
+      "pre_fec_ber": 0.010682423909505209,
+      "post_fec_ber": 0.004109700520833333,
+      "elapsed_sec": 198.82081740000285,
+      "avg_sec_per_input_block_3552bits": 1.0355250906250149,
+      "codec_init_sec": 0.05570990001433529,
+      "tx_gen_sec": 2.2772147999785375,
+      "channel_sec": 0.21449839998967946,
+      "decode_sec": 194.44943199996487,
+      "flush_sec": 1.0997369999822695,
+      "batch_elapsed_sec": 196.94347279999056,
+      "target_post_ber": 1e-08,
+      "min_post_errors": 2000,
+      "stop_reason": "target_errors_reached"
+    }
+  ]
+}

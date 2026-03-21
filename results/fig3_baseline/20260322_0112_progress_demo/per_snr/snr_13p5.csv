@@ -1,0 +1,2 @@
+snr_db,h,batch_blocks,max_blocks,window_blocks,total_blocks,emitted_blocks,flush_blocks,total_bits,pre_fec_errors,post_fec_errors,pre_fec_ber,post_fec_ber,elapsed_sec,avg_sec_per_input_block_3552bits,codec_init_sec,tx_gen_sec,channel_sec,decode_sec,flush_sec,batch_elapsed_sec,target_post_ber,min_post_errors,stop_reason
+13.5,1,4,22,11,12,2,10,49152,649,636,0.013203938802083334,0.012939453125,8.503261800011387,0.7086051500009489,4.952695500018308,0.11739760002819821,0.012156999990111217,3.3191917999938596,0.05777980000129901,3.448899600014556,1e-05,20,target_errors_reached
