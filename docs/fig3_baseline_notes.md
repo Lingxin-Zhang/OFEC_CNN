@@ -285,7 +285,7 @@ python scripts\reproduce_fig3_baseline.py --snr-min 13.5 --snr-max 14.3 --snr-st
 cd D:\PKU\OFEC\project
 python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.05 --h 5 --target-post-ber 1e-8 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 64 --seed 42 --tag h2_err2000_max30000_dense_13p5_14p3_step0p05 --no-plot
 
-python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.7 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 2000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h2_1385_1430 --no-plot --output-dir ofec-0.1.0\results\fig3_baseline
+python ofec-0.1.0\scripts\reproduce_fig3_baseline.py --snr-min 13.8 --snr-max 14.3 --snr-step 0.1 --h 10 --min-post-errors 1000 --max-blocks 30000 --batch-blocks 16 --seed 42 --tag h2_1--385_1430 --no-plot --output-dir ofec-0.1.0\results\fig3_baseline
 ```
 
 ## 输出目录说明
