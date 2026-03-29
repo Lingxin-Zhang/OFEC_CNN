@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+"""eBCH(256,239) 对外入口。
+
+这个文件保留：
+- eBCH 的状态枚举和结果 dataclass
+- 外层 256 位 eBCH 的语义封装
+- 对不同 BCH 后端的统一调用入口
+
+具体的 LUT 构造和 BCH 后端实现已经拆到私有模块，便于阅读和后续维护。
+"""
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 
 import numpy as np
-import galois
+
+from ofec.codec._ebch_backends import (
+    BCHBackend,
+    GaloisBCHBackend,
+    SyndromeLUTBCHBackend,
+    build_bch_backend,
+)
 
 
 class EBCHStatus(str, Enum):
@@ -16,6 +32,8 @@ class EBCHStatus(str, Enum):
 
 @dataclass
 class EBCHDecodeResult:
+    """一次 eBCH 解码的结构化结果。"""
+
     word: np.ndarray[tuple[int, ...], np.dtype[np.int32]]
     error_location: np.ndarray[tuple[int, ...], np.dtype[np.int32]]
     status: EBCHStatus
@@ -25,19 +43,17 @@ class EBCHDecodeResult:
 
 
 class EBCH256_239:
-    """eBCH(256,239)：BCH(255,239,t=2) + 1 位整体奇偶位，三态译码输出。"""
+    """eBCH(256,239): BCH(255,239,t=2) plus one global parity bit."""
 
-    def __init__(self, t: int = 2):
+    def __init__(self, t: int = 2, backend: str | BCHBackend | None = None):
         self.n_bch = 255
         self.k = 239
         self.n_ebch = 256
         self.t = t
-        self.GF2 = galois.GF(2)
-        self.bch = galois.BCH(self.n_bch, self.k)
+        self.backend = build_bch_backend(backend, self.n_bch, self.k)
 
     @staticmethod
     def _as_binary_vector(bits, expected_len: int) -> np.ndarray[tuple[int, ...], np.dtype[np.int32]]:
-        """校验并转换为 int32 二进制向量。输入任意 array-like + 期望长度，输出 ndarray(expected_len,)。"""
         arr = np.asarray(bits, dtype=np.int32).reshape(-1)
         if arr.size != expected_len:
             raise ValueError(f"Expected length {expected_len}, got {arr.size}")
@@ -47,69 +63,27 @@ class EBCH256_239:
 
     @staticmethod
     def _parity_bit(bits: np.ndarray[tuple[int, ...], np.dtype[np.int32]]) -> int:
-        """计算整体奇偶位（所有 bit 之和 mod 2）。输入 ndarray，输出 0 或 1。"""
         return int(np.sum(bits) % 2)
 
-    def encode(
-        self, info_bits: Sequence[int] | np.ndarray[tuple[int, ...], np.dtype[np.int32]]
-    ) -> np.ndarray[tuple[int, ...], np.dtype[np.int32]]:
-        """编码 239 bit 信息为 256 bit eBCH 码字。输入 ndarray(239,)，输出 ndarray(256,)。"""
-        info = self._as_binary_vector(info_bits, self.k)
-        bch_codeword = np.asarray(self.bch.encode(info), dtype=np.int32)
-        p = self._parity_bit(bch_codeword)
-        return np.concatenate([bch_codeword, np.array([p], dtype=np.int32)])
-
-    def decode(
-        self, codeword: Sequence[int] | np.ndarray[tuple[int, ...], np.dtype[np.int32]]
-    ) -> EBCHDecodeResult:
-        """译码 256 bit 接收码字，返回三态 EBCHDecodeResult。输入 ndarray(256,)，输出 EBCHDecodeResult。"""
-        cw = self._as_binary_vector(codeword, self.n_ebch)
-
+    def _decode_inner_bch(
+        self,
+        cw: np.ndarray[tuple[int, ...], np.dtype[np.int32]],
+    ) -> tuple[np.ndarray, np.ndarray, int, int, int | None]:
+        """执行内层 `BCH(255,239)` 解码并补上外层 parity 判定所需信息。"""
         rx_base = cw[: self.n_bch]
         rx_ext = int(cw[self.n_bch])
+        corrected_base, error_indicator = self.backend.decode(rx_base)
 
-        rx_base_gf = self.GF2(rx_base)
-
-        try:
-            corrected_base_gf, error_indicator = self.bch.decode(
-                rx_base_gf, output="codeword", errors=True
-            )
-            corrected_base = np.asarray(corrected_base_gf, dtype=np.int32)
-        except TypeError:
-            decoded_msg_gf, error_indicator = self.bch.decode(
-                rx_base_gf, errors=True
-            )
-            if error_indicator == -1:
-                corrected_base = rx_base.copy()
-            else:
-                corrected_base = np.asarray(
-                    self.bch.encode(np.asarray(decoded_msg_gf, dtype=np.int32)),
-                    dtype=np.int32,
-                )  # type: ignore[misc]
-
-        if int(error_indicator) == -1:
-            return EBCHDecodeResult(
-                word=cw.copy(),
-                error_location=np.zeros(self.n_ebch, dtype=np.int32),
-                status=EBCHStatus.DECODE_FAILURE,
-                bch_error_indicator=-1,
-                parity_flip=0,
-                total_error_estimate=None,
-            )
+        if error_indicator == -1:
+            return cw.copy(), np.zeros(self.n_ebch, dtype=np.int32), -1, 0, None
 
         error_poly = corrected_base ^ rx_base
         d = int(np.sum(error_poly))
         de = int((d + int(np.sum(cw))) % 2)
+        total_error_estimate = d + de
 
-        if d + de > self.t:
-            return EBCHDecodeResult(
-                word=cw.copy(),
-                error_location=np.zeros(self.n_ebch, dtype=np.int32),
-                status=EBCHStatus.DECODE_FAILURE,
-                bch_error_indicator=int(error_indicator),
-                parity_flip=de,
-                total_error_estimate=d + de,
-            )
+        if total_error_estimate > self.t:
+            return cw.copy(), np.zeros(self.n_ebch, dtype=np.int32), error_indicator, de, total_error_estimate
 
         out = np.zeros(self.n_ebch, dtype=np.int32)
         out[: self.n_bch] = corrected_base
@@ -118,17 +92,142 @@ class EBCH256_239:
         error_location = np.zeros(self.n_ebch, dtype=np.int32)
         error_location[: self.n_bch] = error_poly
         error_location[self.n_bch] = de
+        return out, error_location, error_indicator, de, total_error_estimate
 
-        if int(error_indicator) == 0 and de == 0:
-            status = EBCHStatus.VALID_CODEWORD
-        else:
-            status = EBCHStatus.CORRECTED
+    def encode(
+        self, info_bits: Sequence[int] | np.ndarray[tuple[int, ...], np.dtype[np.int32]]
+    ) -> np.ndarray[tuple[int, ...], np.dtype[np.int32]]:
+        """先做 255 位 BCH 编码，再补 1 位整体奇偶校验。"""
+        info = self._as_binary_vector(info_bits, self.k)
+        bch_codeword = self.backend.encode(info)
+        p = self._parity_bit(bch_codeword)
+        return np.concatenate([bch_codeword, np.array([p], dtype=np.int32)])
 
+    def encode_many(
+        self,
+        info_batch: Sequence[Sequence[int]] | np.ndarray,
+    ) -> np.ndarray:
+        batch = np.asarray(info_batch, dtype=np.int32)
+        if batch.ndim != 2 or batch.shape[1] != self.k:
+            raise ValueError(f"Expected shape (batch, {self.k}), got {batch.shape}")
+        if not np.all((batch == 0) | (batch == 1)):
+            raise ValueError("Input must be a binary matrix of 0/1")
+
+        bch_codewords = self.backend.encode_many(batch)
+        parity = (np.sum(bch_codewords, axis=1, keepdims=True) & 1).astype(np.int32)
+        return np.concatenate([bch_codewords, parity], axis=1)
+
+    def decode(
+        self, codeword: Sequence[int] | np.ndarray[tuple[int, ...], np.dtype[np.int32]]
+    ) -> EBCHDecodeResult:
+        """解 256 位 eBCH 码字，并输出三态解码结果。"""
+        cw = self._as_binary_vector(codeword, self.n_ebch)
+        word, error_location, error_indicator, parity_flip, total_error_estimate = self._decode_inner_bch(cw)
+
+        if error_indicator == -1 or (
+            total_error_estimate is not None and total_error_estimate > self.t
+        ):
+            return EBCHDecodeResult(
+                word=word,
+                error_location=error_location,
+                status=EBCHStatus.DECODE_FAILURE,
+                bch_error_indicator=error_indicator,
+                parity_flip=parity_flip,
+                total_error_estimate=total_error_estimate,
+            )
+
+        status = (
+            EBCHStatus.VALID_CODEWORD
+            if error_indicator == 0 and parity_flip == 0
+            else EBCHStatus.CORRECTED
+        )
         return EBCHDecodeResult(
-            word=out,
+            word=word,
             error_location=error_location,
             status=status,
-            bch_error_indicator=int(error_indicator),
-            parity_flip=de,
-            total_error_estimate=d + de,
+            bch_error_indicator=error_indicator,
+            parity_flip=parity_flip,
+            total_error_estimate=total_error_estimate,
         )
+
+    def decode_many(
+        self,
+        codeword_batch: Sequence[Sequence[int]] | np.ndarray,
+    ) -> list[EBCHDecodeResult]:
+        batch = np.asarray(codeword_batch, dtype=np.int32)
+        if batch.ndim != 2 or batch.shape[1] != self.n_ebch:
+            raise ValueError(f"Expected shape (batch, {self.n_ebch}), got {batch.shape}")
+        if not np.all((batch == 0) | (batch == 1)):
+            raise ValueError("Input must be a binary matrix of 0/1")
+
+        corrected_base_batch, indicators = self.backend.decode_many(batch[:, : self.n_bch])
+        results: list[EBCHDecodeResult] = []
+        for idx in range(batch.shape[0]):
+            cw = batch[idx]
+            error_indicator = int(indicators[idx])
+            if error_indicator == -1:
+                results.append(
+                    EBCHDecodeResult(
+                        word=cw.copy(),
+                        error_location=np.zeros(self.n_ebch, dtype=np.int32),
+                        status=EBCHStatus.DECODE_FAILURE,
+                        bch_error_indicator=-1,
+                        parity_flip=0,
+                        total_error_estimate=None,
+                    )
+                )
+                continue
+
+            corrected_base = corrected_base_batch[idx]
+            error_poly = corrected_base ^ cw[: self.n_bch]
+            d = int(np.sum(error_poly))
+            de = int((d + int(np.sum(cw))) % 2)
+            total_error_estimate = d + de
+
+            if total_error_estimate > self.t:
+                results.append(
+                    EBCHDecodeResult(
+                        word=cw.copy(),
+                        error_location=np.zeros(self.n_ebch, dtype=np.int32),
+                        status=EBCHStatus.DECODE_FAILURE,
+                        bch_error_indicator=error_indicator,
+                        parity_flip=de,
+                        total_error_estimate=total_error_estimate,
+                    )
+                )
+                continue
+
+            word = np.zeros(self.n_ebch, dtype=np.int32)
+            word[: self.n_bch] = corrected_base
+            word[self.n_bch] = int(cw[self.n_bch]) ^ de
+
+            error_location = np.zeros(self.n_ebch, dtype=np.int32)
+            error_location[: self.n_bch] = error_poly
+            error_location[self.n_bch] = de
+            status = (
+                EBCHStatus.VALID_CODEWORD
+                if error_indicator == 0 and de == 0
+                else EBCHStatus.CORRECTED
+            )
+            results.append(
+                EBCHDecodeResult(
+                    word=word,
+                    error_location=error_location,
+                    status=status,
+                    bch_error_indicator=error_indicator,
+                    parity_flip=de,
+                    total_error_estimate=total_error_estimate,
+                )
+            )
+        return results
+
+
+__all__ = [
+    "BCHBackend",
+    "GaloisBCHBackend",
+    "SyndromeLUTBCHBackend",
+    "build_bch_backend",
+    "EBCHStatus",
+    "EBCHDecodeResult",
+    "EBCH256_239",
+]

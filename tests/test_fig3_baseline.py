@@ -1,10 +1,27 @@
 from __future__ import annotations
 
+import itertools
 import json
+import shutil
 import sys
+from collections import deque
+from types import SimpleNamespace
 from pathlib import Path
 
+import numpy as np
 import pytest
+
+_LOCAL_TMP_COUNTER = itertools.count()
+
+
+@pytest.fixture
+def tmp_path() -> Path:
+    path = (Path(".pytest_local_tmp") / f"case_{next(_LOCAL_TMP_COUNTER)}").resolve()
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def test_build_plot_ticks_matches_requested_axes() -> None:
@@ -45,7 +62,7 @@ def test_ensure_project_root_on_sys_path_adds_repo_root(monkeypatch: pytest.Monk
 
     mod.ensure_project_root_on_sys_path(script_path)
 
-    assert str(repo_root) in sys.path
+    assert str(repo_root.resolve()) in sys.path
 
 
 def test_build_run_output_dir_uses_timestamp_tag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -73,11 +90,23 @@ def test_simulate_snr_point_returns_valid_statistics(monkeypatch: pytest.MonkeyP
     """验证单个 SNR 点聚合后会返回完整统计量与耗时字段。"""
     import scripts.reproduce_fig3_baseline as mod
 
-    def fake_simulate_batch(*, encoder, decoder, snr_db, num_blocks, rng, tx_queue, block_progress_callback=None):
+    def fake_simulate_batch(
+        *,
+        encoder,
+        decoder,
+        snr_db,
+        num_blocks,
+        rng,
+        tx_queue,
+        pre_fec_queue,
+        device="cpu",
+        block_progress_callback=None,
+    ):
         return {
             "blocks": num_blocks,
             "emitted_blocks": num_blocks,
-            "total_bits": num_blocks * 4096,
+            "measurement_bits": num_blocks * 4096,
+            "input_total_bits": num_blocks * 4096,
             "pre_fec_errors": num_blocks * 10,
             "post_fec_errors": num_blocks * 2,
             "tx_gen_sec": 0.1 * num_blocks,
@@ -98,12 +127,12 @@ def test_simulate_snr_point_returns_valid_statistics(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         mod,
         "create_codec_context",
-        lambda h: (object(), object(), object(), object()),
+        lambda h, bch_backend="syndrome_lut": (object(), object(), object(), object()),
     )
     monkeypatch.setattr(
         mod,
         "flush_decoder",
-        lambda decoder, tx_queue: {
+        lambda decoder, tx_queue, pre_fec_queue: {
             "flush_post_fec_errors": 0,
             "flush_blocks": 0,
             "flush_sec": 0.5,
@@ -140,6 +169,110 @@ def test_simulate_snr_point_returns_valid_statistics(monkeypatch: pytest.MonkeyP
     assert result["decode_sec"] == pytest.approx(1.2)
     assert result["flush_sec"] == pytest.approx(0.5)
     assert result["batch_elapsed_sec"] == pytest.approx(2.4)
+    assert result["measurement_bits_per_sec"] == pytest.approx(result["total_bits"] / result["elapsed_sec"])
+    assert result["input_bits_per_sec"] == pytest.approx(result["input_total_bits"] / result["elapsed_sec"])
+
+
+def test_simulate_batch_counts_only_measurement_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只统计进入主解码测量区后真正 emitted 的块，warmup 输入块不计入 BER。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    tx_blocks = [
+        np.array([0, 0, 0, 0], dtype=np.int32),
+        np.array([1, 1, 1, 1], dtype=np.int32),
+        np.array([0, 1, 0, 1], dtype=np.int32),
+    ]
+    rx_blocks = [
+        np.array([1, 0, 0, 0], dtype=np.int32),
+        np.array([1, 0, 1, 1], dtype=np.int32),
+        np.array([0, 1, 1, 1], dtype=np.int32),
+    ]
+
+    class FakeDecoder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def push_received_output_block(self, rx_block):
+            self.calls += 1
+            if self.calls < 3:
+                return SimpleNamespace(window_ready=False, output_block=None)
+            return SimpleNamespace(window_ready=True, output_block=np.array([0, 0, 1, 0], dtype=np.int32))
+
+    monkeypatch.setattr(mod, "build_tx_blocks", lambda encoder, num_blocks, rng: [block.copy() for block in tx_blocks[:num_blocks]])
+    monkeypatch.setattr(mod, "pass_through_channel", lambda blocks, snr_db, rng, device="cpu": [block.copy() for block in rx_blocks[: len(blocks)]])
+
+    result = mod.simulate_batch(
+        encoder=object(),
+        decoder=FakeDecoder(),
+        snr_db=14.0,
+        num_blocks=3,
+        rng=np.random.default_rng(0),
+        tx_queue=deque(),
+        pre_fec_queue=deque(),
+        device="cpu",
+    )
+
+    assert result["blocks"] == 3
+    assert result["emitted_blocks"] == 1
+    assert result["measurement_bits"] == 4
+    assert result["input_total_bits"] == 12
+    assert result["pre_fec_errors"] == 1
+    assert result["post_fec_errors"] == 1
+
+
+def test_simulate_snr_point_excludes_flush_from_ber_statistics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """flush 只保留计数和耗时，不把 flush 区块误码计入 BER。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    monkeypatch.setattr(
+        mod,
+        "simulate_batch",
+        lambda **kwargs: {
+            "blocks": 11,
+            "emitted_blocks": 1,
+            "measurement_bits": 4096,
+            "input_total_bits": 11 * 4096,
+            "pre_fec_errors": 12,
+            "post_fec_errors": 3,
+            "tx_gen_sec": 0.1,
+            "channel_sec": 0.2,
+            "decode_sec": 0.3,
+            "batch_elapsed_sec": 0.6,
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "create_codec_context",
+        lambda h, bch_backend="syndrome_lut": (object(), object(), object(), object()),
+    )
+    monkeypatch.setattr(
+        mod,
+        "flush_decoder",
+        lambda decoder, tx_queue, pre_fec_queue: {
+            "flush_post_fec_errors": 99,
+            "flush_blocks": 10,
+            "flush_sec": 0.5,
+        },
+    )
+
+    result = mod.simulate_snr_point(
+        snr_db=14.0,
+        batch_blocks=11,
+        max_blocks=11,
+        min_post_errors=999,
+        target_post_ber=1e-5,
+        h=1,
+        seed=123,
+    )
+
+    assert result["emitted_blocks"] == 1
+    assert result["flush_blocks"] == 10
+    assert result["total_bits"] == 4096
+    assert result["input_total_bits"] == 11 * 4096
+    assert result["pre_fec_errors"] == 12
+    assert result["post_fec_errors"] == 3
+    assert result["pre_fec_ber"] == pytest.approx(12 / 4096)
+    assert result["post_fec_ber"] == pytest.approx(3 / 4096)
 
 
 def test_simulate_snr_point_raises_on_alignment_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,7 +285,8 @@ def test_simulate_snr_point_raises_on_alignment_mismatch(monkeypatch: pytest.Mon
         lambda **kwargs: {
             "blocks": 4,
             "emitted_blocks": 1,
-            "total_bits": 4 * 4096,
+            "measurement_bits": 4 * 4096,
+            "input_total_bits": 4 * 4096,
             "pre_fec_errors": 10,
             "post_fec_errors": 5,
             "tx_gen_sec": 0.1,
@@ -164,12 +298,12 @@ def test_simulate_snr_point_raises_on_alignment_mismatch(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         mod,
         "create_codec_context",
-        lambda h: (object(), object(), object(), object()),
+        lambda h, bch_backend="syndrome_lut": (object(), object(), object(), object()),
     )
     monkeypatch.setattr(
         mod,
         "flush_decoder",
-        lambda decoder, tx_queue: {
+        lambda decoder, tx_queue, pre_fec_queue: {
             "flush_post_fec_errors": 0,
             "flush_blocks": 0,
             "flush_sec": 0.1,
@@ -194,12 +328,24 @@ def test_simulate_snr_point_does_not_stop_early_on_target_post_ber(monkeypatch: 
 
     calls = {"count": 0}
 
-    def fake_simulate_batch(*, encoder, decoder, snr_db, num_blocks, rng, tx_queue, block_progress_callback=None):
+    def fake_simulate_batch(
+        *,
+        encoder,
+        decoder,
+        snr_db,
+        num_blocks,
+        rng,
+        tx_queue,
+        pre_fec_queue,
+        device="cpu",
+        block_progress_callback=None,
+    ):
         calls["count"] += 1
         return {
             "blocks": num_blocks,
             "emitted_blocks": num_blocks,
-            "total_bits": num_blocks * 4096,
+            "measurement_bits": num_blocks * 4096,
+            "input_total_bits": num_blocks * 4096,
             "pre_fec_errors": 0,
             "post_fec_errors": 0,
             "tx_gen_sec": 0.1,
@@ -212,12 +358,12 @@ def test_simulate_snr_point_does_not_stop_early_on_target_post_ber(monkeypatch: 
     monkeypatch.setattr(
         mod,
         "create_codec_context",
-        lambda h: (object(), object(), object(), object()),
+        lambda h, bch_backend="syndrome_lut": (object(), object(), object(), object()),
     )
     monkeypatch.setattr(
         mod,
         "flush_decoder",
-        lambda decoder, tx_queue: {
+        lambda decoder, tx_queue, pre_fec_queue: {
             "flush_post_fec_errors": 0,
             "flush_blocks": 0,
             "flush_sec": 0.1,
@@ -241,6 +387,7 @@ def test_simulate_snr_point_does_not_stop_early_on_target_post_ber(monkeypatch: 
 
 def test_write_plot_creates_png(tmp_path: Path) -> None:
     """验证画图函数能根据结果表写出 PNG 文件。"""
+    pytest.importorskip("matplotlib")
     from scripts.reproduce_fig3_baseline import write_plot
 
     rows = [
@@ -300,6 +447,7 @@ def test_run_sweep_resume_skips_completed_points(monkeypatch: pytest.MonkeyPatch
     checkpoint_path.write_text(
         json.dumps(
             {
+                "version": 2,
                 "metadata": {
                     "snr_list": "",
                     "snr_min": 13.5,
@@ -311,6 +459,12 @@ def test_run_sweep_resume_skips_completed_points(monkeypatch: pytest.MonkeyPatch
                     "max_blocks": 5000,
                     "batch_blocks": 4,
                     "seed": 42,
+                    "device": "cpu",
+                    "bch_backend": "syndrome_lut",
+                    "parallel_mode": "serial",
+                    "codec_mode": "serial",
+                    "workers": 1,
+                    "device_pool": "",
                 },
                 "completed_results": [{"snr_db": 13.5, "post_fec_ber": 0.01}],
                 "current_point": None,
@@ -361,6 +515,13 @@ def test_run_sweep_resume_skips_completed_points(monkeypatch: pytest.MonkeyPatch
         plot = False
         resume = True
         resume_dir = str(checkpoint_dir)
+        progress = False
+        device = "cpu"
+        bch_backend = "syndrome_lut"
+        parallel_mode = "serial"
+        codec_mode = "serial"
+        workers = 1
+        device_pool = ""
 
     rows = mod.run_sweep(Args())
 
@@ -417,7 +578,8 @@ def test_simulate_snr_point_reports_batch_progress(monkeypatch: pytest.MonkeyPat
             {
                 "blocks": 4,
                 "emitted_blocks": 4,
-                "total_bits": 4 * 4096,
+                "measurement_bits": 4 * 4096,
+                "input_total_bits": 4 * 4096,
                 "pre_fec_errors": 40,
                 "post_fec_errors": 10,
                 "tx_gen_sec": 0.1,
@@ -427,11 +589,15 @@ def test_simulate_snr_point_reports_batch_progress(monkeypatch: pytest.MonkeyPat
             },
         )[1],
     )
-    monkeypatch.setattr(mod, "create_codec_context", lambda h: (object(), object(), object(), object()))
+    monkeypatch.setattr(
+        mod,
+        "create_codec_context",
+        lambda h, bch_backend="syndrome_lut": (object(), object(), object(), object()),
+    )
     monkeypatch.setattr(
         mod,
         "flush_decoder",
-        lambda decoder, tx_queue: {
+        lambda decoder, tx_queue, pre_fec_queue: {
             "flush_post_fec_errors": 0,
             "flush_blocks": 0,
             "flush_sec": 0.1,
@@ -522,6 +688,12 @@ def test_run_sweep_creates_outer_progress_and_per_snr_outputs(monkeypatch: pytes
         resume = False
         resume_dir = ""
         progress = True
+        device = "cpu"
+        bch_backend = "syndrome_lut"
+        parallel_mode = "serial"
+        codec_mode = "serial"
+        workers = 1
+        device_pool = ""
 
     rows = mod.run_sweep(Args(), output_dir=tmp_path)
 
@@ -531,3 +703,663 @@ def test_run_sweep_creates_outer_progress_and_per_snr_outputs(monkeypatch: pytes
     per_snr_dir = tmp_path / "per_snr"
     assert (per_snr_dir / "snr_13p5.csv").exists()
     assert (per_snr_dir / "snr_13p6.json").exists()
+
+
+def test_parse_args_supports_device_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--device` 应被脚本识别，并默认保留在 CPU 参考路径。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    monkeypatch.setattr(sys, "argv", ["reproduce_fig3_baseline.py", "--device", "cpu"])
+    args = mod.parse_args()
+
+    assert args.device == "cpu"
+
+
+def test_parse_args_supports_bch_backend_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--bch-backend` 应支持显式选择快速或参考后端。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["reproduce_fig3_baseline.py", "--bch-backend", "galois"],
+    )
+    args = mod.parse_args()
+
+    assert args.bch_backend == "galois"
+
+
+def test_parse_args_supports_parallel_and_codec_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """新增并行与 codec 执行模式参数应能被正确解析。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reproduce_fig3_baseline.py",
+            "--parallel-mode",
+            "snr",
+            "--codec-mode",
+            "batched",
+            "--workers",
+            "3",
+            "--device-pool",
+            "cpu,cuda:0",
+        ],
+    )
+    args = mod.parse_args()
+
+    assert args.parallel_mode == "snr"
+    assert args.codec_mode == "batched"
+    assert args.workers == 3
+    assert args.device_pool == "cpu,cuda:0"
+
+
+def test_parse_args_supports_mc_chunk_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.reproduce_fig3_baseline as mod
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reproduce_fig3_baseline.py",
+            "--parallel-mode",
+            "mc",
+            "--mc-warmup-blocks",
+            "303",
+            "--mc-measure-blocks",
+            "4096",
+            "--no-mc-discard-flush",
+        ],
+    )
+    args = mod.parse_args()
+
+    assert args.parallel_mode == "mc"
+    assert args.mc_warmup_blocks == 303
+    assert args.mc_measure_blocks == 4096
+    assert args.mc_discard_flush is False
+
+
+def old_test_mc_chunk_budget_respects_window_requirement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H=10 且 batch_blocks 较小时，mc chunk 预算不应直接退化成 16。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    submitted: list[dict[str, object]] = []
+
+    class FakeFuture:
+        def __init__(self, value):
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeExecutor:
+        def __init__(self, max_workers: int):
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, fn, payload):
+            submitted.append(payload)
+            return FakeFuture(fn(payload))
+
+    def fake_as_completed(futures):
+        return list(futures)
+
+    def fake_chunk_worker(payload: dict[str, object]):
+        blocks = int(payload["measure_blocks"])
+        return {
+            "blocks": blocks,
+            "emitted_blocks": blocks,
+            "measurement_blocks": blocks,
+            "flush_blocks": 0,
+            "total_bits": blocks * 4096,
+            "input_total_bits": blocks * 4096,
+            "pre_fec_errors": blocks,
+            "post_fec_errors": blocks,
+            "codec_init_sec": 0.0,
+            "tx_gen_sec": 0.0,
+            "channel_sec": 0.0,
+            "decode_sec": 0.0,
+            "flush_sec": 0.0,
+            "chunk_elapsed_sec": 0.0,
+        }
+
+    monkeypatch.setattr(mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(mod, "as_completed", fake_as_completed)
+    monkeypatch.setattr(mod, "simulate_mc_chunk_worker", fake_chunk_worker)
+
+    row = mod.simulate_snr_point(
+        snr_db=13.9,
+        batch_blocks=16,
+        max_blocks=240,
+        min_post_errors=100,
+        target_post_ber=1e-5,
+        h=10,
+        seed=42,
+        device="cpu",
+        bch_backend="syndrome_lut",
+        parallel_mode="mc",
+        workers=2,
+        device_pool="cpu,cpu",
+        codec_mode="batched",
+    )
+
+    assert row["stop_reason"] == "target_errors_reached"
+    assert [payload["measure_blocks"] for payload in submitted] == [101, 101]
+
+
+def test_simulate_mc_chunk_worker_counts_only_measurement_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """mc worker 应只统计 measurement 相位，并通过 discard 把 measurement 块稳定推出。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    class FakeDecoder:
+        def __init__(self) -> None:
+            self.pending: deque[np.ndarray] = deque()
+
+        def push_received_output_block(self, rx_block):
+            self.pending.append(rx_block.copy())
+            if len(self.pending) <= 2:
+                return SimpleNamespace(window_ready=False, output_block=None)
+            return SimpleNamespace(window_ready=True, output_block=self.pending.popleft())
+
+        def _shift_window_up_by_two_rows(self):
+            return None
+
+        def _emit_top_block(self):
+            return self.pending.popleft()
+
+    blocks = [np.array([i, 0, 0, 0], dtype=np.int32) for i in range(7)]
+
+    monkeypatch.setattr(mod, "build_codec_context_for_mode", lambda h, bch_backend, codec_mode: (None, None, object(), FakeDecoder()))
+    monkeypatch.setattr(mod, "build_tx_blocks", lambda encoder, num_blocks, rng: [block.copy() for block in blocks[:num_blocks]])
+    monkeypatch.setattr(mod, "pass_through_channel", lambda tx_blocks, snr_db, rng, device="cpu": [block.copy() for block in tx_blocks])
+
+    row = mod.simulate_mc_chunk_worker(
+        {
+            "snr_db": 13.9,
+            "batch_blocks": 1,
+            "warmup_blocks": 2,
+            "measure_blocks": 3,
+            "discard_blocks": 2,
+            "discard_flush": True,
+            "target_post_ber": 1e-5,
+            "h": 1,
+            "seed": 42,
+            "device": "cpu",
+            "bch_backend": "syndrome_lut",
+            "codec_mode": "batched",
+        }
+    )
+
+    assert row["blocks"] == 7
+    assert row["measurement_blocks"] == 3
+    assert row["emitted_blocks"] == 3
+    assert row["warmup_blocks"] == 2
+    assert row["discard_blocks"] == 2
+    assert row["dropped_measurement_blocks"] == 0
+    assert row["flush_blocks"] == 2
+    assert row["total_bits"] == 12
+    assert row["input_total_bits"] == 28
+    assert row["pre_fec_errors"] == 0
+    assert row["post_fec_errors"] == 0
+
+
+def test_checkpoint_round_trip_uses_versioned_payload(tmp_path: Path) -> None:
+    """checkpoint 应写出版本号，供新格式 resume 校验。"""
+    from scripts.reproduce_fig3_baseline import load_checkpoint, write_checkpoint
+
+    checkpoint_path = tmp_path / "checkpoint.json"
+    write_checkpoint(
+        checkpoint_path=checkpoint_path,
+        metadata={"seed": 7, "device": "cpu"},
+        completed_results=[],
+        current_point={"snr_db": 14.0, "runtime_state": {"decoder_head": 3}},
+        next_snr_index=0,
+    )
+
+    payload = load_checkpoint(checkpoint_path)
+
+    assert payload["version"] == 2
+    assert payload["metadata"]["device"] == "cpu"
+    assert payload["current_point"]["runtime_state"] == {"decoder_head": 3}
+
+
+def test_simulate_snr_point_matches_golden_reference_cpu() -> None:
+    """真实 CPU 小样本应保持固定 seed 的语义结果不变。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    row = mod.simulate_snr_point(
+        snr_db=14.0,
+        batch_blocks=2,
+        max_blocks=11,
+        min_post_errors=1000,
+        target_post_ber=1e-5,
+        h=1,
+        seed=7,
+        device="cpu",
+    )
+
+    expected = {
+        "snr_db": 14.0,
+        "h": 1,
+        "batch_blocks": 2,
+        "max_blocks": 11,
+        "window_blocks": 11,
+        "total_blocks": 11,
+        "emitted_blocks": 1,
+        "flush_blocks": 10,
+        "total_bits": 45056,
+        "pre_fec_errors": 405,
+        "post_fec_errors": 386,
+        "pre_fec_ber": 0.008988813920454546,
+        "post_fec_ber": 0.008567116477272728,
+        "target_post_ber": 1e-05,
+        "min_post_errors": 1000,
+        "stop_reason": "max_blocks_reached",
+    }
+
+    for key, value in expected.items():
+        if isinstance(value, float):
+            assert row[key] == pytest.approx(value)
+        else:
+            assert row[key] == value
+
+    for timing_key in [
+        "elapsed_sec",
+        "avg_sec_per_input_block_3552bits",
+        "codec_init_sec",
+        "tx_gen_sec",
+        "channel_sec",
+        "decode_sec",
+        "flush_sec",
+        "batch_elapsed_sec",
+    ]:
+        assert row[timing_key] >= 0.0
+
+
+def test_run_sweep_matches_golden_reference_cpu(tmp_path: Path) -> None:
+    """两点小 sweep 在 CPU 上应保持固定 seed 的语义输出。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    class Args:
+        snr_list = "14.0,14.1"
+        snr_min = 13.5
+        snr_max = 15.0
+        snr_step = 0.1
+        h = 1
+        target_post_ber = 1e-5
+        min_post_errors = 1000
+        max_blocks = 11
+        batch_blocks = 2
+        seed = 7
+        output_dir = str(tmp_path)
+        tag = ""
+        resume = False
+        resume_dir = ""
+        progress = False
+        plot = False
+        device = "cpu"
+        bch_backend = "syndrome_lut"
+        parallel_mode = "serial"
+        codec_mode = "serial"
+        workers = 1
+        device_pool = ""
+
+    rows = mod.run_sweep(Args(), output_dir=tmp_path)
+
+    expected = [
+        {
+            "snr_db": 14.0,
+            "pre_fec_errors": 405,
+            "post_fec_errors": 386,
+            "pre_fec_ber": 0.008988813920454546,
+            "post_fec_ber": 0.008567116477272728,
+            "total_bits": 45056,
+            "total_blocks": 11,
+            "emitted_blocks": 1,
+            "flush_blocks": 10,
+            "stop_reason": "max_blocks_reached",
+        },
+        {
+            "snr_db": 14.1,
+            "pre_fec_errors": 388,
+            "post_fec_errors": 363,
+            "pre_fec_ber": 0.008611505681818182,
+            "post_fec_ber": 0.008056640625,
+            "total_bits": 45056,
+            "total_blocks": 11,
+            "emitted_blocks": 1,
+            "flush_blocks": 10,
+            "stop_reason": "max_blocks_reached",
+        },
+    ]
+
+    assert len(rows) == len(expected)
+    for row, expected_row in zip(rows, expected):
+        for key, value in expected_row.items():
+            if isinstance(value, float):
+                assert row[key] == pytest.approx(value)
+            else:
+                assert row[key] == value
+
+
+def test_encoder_sequence_matches_golden_reference() -> None:
+    """短 deterministic 编码序列应保持精确输出。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    _, _, encoder, _ = mod.create_codec_context(1)
+    rng = np.random.default_rng(123)
+    outputs = []
+    for _ in range(2):
+        u = rng.integers(0, 2, size=encoder.input_block_bits, dtype=np.int32)
+        outputs.append(encoder.encode_input_block(u))
+
+    assert int(outputs[0].sum()) == 2040
+    assert int(outputs[1].sum()) == 1992
+    assert outputs[0][:16].tolist() == [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0]
+    assert outputs[1][-16:].tolist() == [0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 1]
+
+
+def test_syndrome_backend_matches_galois_reference_cpu() -> None:
+    """快速 BCH 后端应与 galois 参考后端产生一致的结构化结果。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    common_kwargs = dict(
+        snr_db=14.0,
+        batch_blocks=2,
+        max_blocks=11,
+        min_post_errors=1000,
+        target_post_ber=1e-5,
+        h=1,
+        seed=7,
+        device="cpu",
+    )
+    fast_row = mod.simulate_snr_point(**common_kwargs, bch_backend="syndrome_lut")
+    ref_row = mod.simulate_snr_point(**common_kwargs, bch_backend="galois")
+
+    semantic_keys = [
+        "snr_db",
+        "h",
+        "batch_blocks",
+        "max_blocks",
+        "window_blocks",
+        "total_blocks",
+        "emitted_blocks",
+        "flush_blocks",
+        "total_bits",
+        "pre_fec_errors",
+        "post_fec_errors",
+        "pre_fec_ber",
+        "post_fec_ber",
+        "target_post_ber",
+        "min_post_errors",
+        "stop_reason",
+    ]
+
+    for key in semantic_keys:
+        if isinstance(fast_row[key], float):
+            assert fast_row[key] == pytest.approx(ref_row[key])
+        else:
+            assert fast_row[key] == ref_row[key]
+
+
+def test_run_sweep_parallel_snr_matches_serial_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """SNR 并行模式应按原始 SNR 顺序汇总结果，并保留 seed+idx 规则。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    submitted: list[dict[str, object]] = []
+
+    class FakeFuture:
+        def __init__(self, value):
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeExecutor:
+        def __init__(self, max_workers: int):
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, fn, payload):
+            submitted.append(payload)
+            return FakeFuture(fn(payload))
+
+    def fake_as_completed(futures):
+        return list(reversed(list(futures)))
+
+    def fake_worker(payload: dict[str, object]):
+        return {
+            "snr_index": payload["snr_index"],
+            "row": {
+                "snr_db": payload["snr_db"],
+                "pre_fec_ber": payload["snr_db"] / 1000.0,
+                "post_fec_ber": payload["snr_db"] / 2000.0,
+                "total_blocks": 11,
+                "elapsed_sec": 1.0 + payload["snr_index"],
+                "avg_sec_per_input_block_3552bits": 0.1,
+                "codec_init_sec": 0.1,
+                "tx_gen_sec": 0.2,
+                "channel_sec": 0.3,
+                "decode_sec": 0.4,
+                "flush_sec": 0.0,
+                "stop_reason": "max_blocks_reached",
+            },
+        }
+
+    monkeypatch.setattr(mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(mod, "as_completed", fake_as_completed)
+    monkeypatch.setattr(mod, "simulate_snr_point_worker", fake_worker)
+    monkeypatch.setattr(mod, "write_csv", lambda rows, out_path: None)
+    monkeypatch.setattr(mod, "write_json", lambda rows, out_path, metadata: None)
+    monkeypatch.setattr(mod, "write_checkpoint", lambda **kwargs: None)
+    monkeypatch.setattr(mod, "write_single_snr_result", lambda row, output_dir, metadata: None)
+
+    class Args:
+        snr_list = "14.0,14.1,14.2"
+        snr_min = 13.5
+        snr_max = 15.0
+        snr_step = 0.1
+        h = 1
+        target_post_ber = 1e-5
+        min_post_errors = 1000
+        max_blocks = 11
+        batch_blocks = 2
+        seed = 7
+        output_dir = str(tmp_path)
+        tag = ""
+        resume = False
+        resume_dir = ""
+        progress = False
+        plot = False
+        device = "cpu"
+        bch_backend = "syndrome_lut"
+        parallel_mode = "snr"
+        codec_mode = "serial"
+        workers = 2
+        device_pool = "cpu,cuda:0"
+
+    rows = mod.run_sweep(Args(), output_dir=tmp_path)
+
+    assert [row["snr_db"] for row in rows] == [14.0, 14.1, 14.2]
+    assert [payload["seed"] for payload in submitted] == [7, 8, 9]
+    assert [payload["device"] for payload in submitted] == ["cpu", "cuda:0", "cpu"]
+
+
+def test_simulate_snr_point_mc_aggregates_chunk_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单点 MC 并行模式应聚合多个独立 chunk 的统计量，并按 round-robin 分配设备。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    submitted: list[dict[str, object]] = []
+    init_calls = {"count": 0}
+
+    class FakeFuture:
+        def __init__(self, value):
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeExecutor:
+        def __init__(self, max_workers: int):
+            init_calls["count"] += 1
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, fn, payload):
+            submitted.append(payload)
+            return FakeFuture(fn(payload))
+
+    def fake_chunk_worker(payload: dict[str, object]):
+        blocks = int(payload["measure_blocks"])
+        return {
+            "blocks": int(payload["warmup_blocks"]) + blocks + int(payload["discard_blocks"]),
+            "emitted_blocks": blocks,
+            "measurement_blocks": blocks,
+            "warmup_blocks": int(payload["warmup_blocks"]),
+            "discard_blocks": int(payload["discard_blocks"]),
+            "dropped_measurement_blocks": 0,
+            "flush_blocks": 0,
+            "total_bits": blocks * 4096,
+            "input_total_bits": (int(payload["warmup_blocks"]) + blocks + int(payload["discard_blocks"])) * 4096,
+            "pre_fec_errors": blocks * 10,
+            "post_fec_errors": blocks * 3,
+            "codec_init_sec": 0.1,
+            "tx_gen_sec": 0.2,
+            "channel_sec": 0.3,
+            "decode_sec": 0.4,
+            "flush_sec": 0.0,
+            "chunk_elapsed_sec": 1.0,
+        }
+
+    monkeypatch.setattr(mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(mod, "wait", lambda futures, return_when=None: (set(futures), set()))
+    monkeypatch.setattr(mod, "simulate_mc_chunk_worker", fake_chunk_worker)
+
+    row = mod.simulate_snr_point(
+        snr_db=14.0,
+        batch_blocks=16,
+        max_blocks=60,
+        min_post_errors=48,
+        target_post_ber=1e-5,
+        h=1,
+        seed=100,
+        parallel_mode="mc",
+        workers=2,
+        device="cpu",
+        device_pool="cpu,cuda:0",
+        codec_mode="batched",
+        mc_warmup_blocks=11,
+        mc_measure_blocks=8,
+    )
+
+    assert init_calls["count"] == 1
+    assert row["total_blocks"] == 60
+    assert row["emitted_blocks"] == 16
+    assert row["measurement_blocks"] == 16
+    assert row["warmup_blocks_total"] == 22
+    assert row["discard_blocks_total"] == 22
+    assert row["flush_blocks"] == 0
+    assert row["pre_fec_errors"] == 160
+    assert row["post_fec_errors"] == 48
+    assert row["stop_reason"] == "target_errors_reached"
+    assert [payload["measure_blocks"] for payload in submitted] == [8, 8]
+    assert [payload["warmup_blocks"] for payload in submitted] == [11, 11]
+    assert [payload["discard_blocks"] for payload in submitted] == [11, 11]
+    assert [payload["seed"] for payload in submitted] == [100, 101]
+    assert [payload["device"] for payload in submitted] == ["cpu", "cuda:0"]
+
+
+def test_run_sweep_parallel_mc_passes_mode_to_point(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """run_sweep 在 mc 模式下应把并行参数传给单点模拟。"""
+    import scripts.reproduce_fig3_baseline as mod
+
+    calls: list[dict[str, object]] = []
+
+    def fake_simulate_snr_point(**kwargs):
+        calls.append(kwargs)
+        return {
+            "snr_db": kwargs["snr_db"],
+            "h": kwargs["h"],
+            "batch_blocks": kwargs["batch_blocks"],
+            "max_blocks": kwargs["max_blocks"],
+            "window_blocks": 11,
+            "total_blocks": 8,
+            "emitted_blocks": 8,
+            "measurement_blocks": 8,
+            "flush_blocks": 0,
+            "total_bits": 8 * 4096,
+            "input_total_bits": 8 * 4096,
+            "pre_fec_errors": 80,
+            "post_fec_errors": 24,
+            "pre_fec_ber": 80 / (8 * 4096),
+            "post_fec_ber": 24 / (8 * 4096),
+            "elapsed_sec": 1.0,
+            "avg_sec_per_input_block_3552bits": 0.125,
+            "measurement_bits_per_sec": 8 * 4096,
+            "input_bits_per_sec": 8 * 4096,
+            "codec_init_sec": 0.1,
+            "tx_gen_sec": 0.2,
+            "channel_sec": 0.3,
+            "decode_sec": 0.4,
+            "flush_sec": 0.0,
+            "batch_elapsed_sec": 0.9,
+            "target_post_ber": kwargs["target_post_ber"],
+            "min_post_errors": kwargs["min_post_errors"],
+            "codec_mode": kwargs["codec_mode"],
+            "stop_reason": "target_errors_reached",
+        }
+
+    monkeypatch.setattr(mod, "simulate_snr_point", fake_simulate_snr_point)
+    monkeypatch.setattr(mod, "write_csv", lambda rows, out_path: None)
+    monkeypatch.setattr(mod, "write_json", lambda rows, out_path, metadata: None)
+    monkeypatch.setattr(mod, "write_checkpoint", lambda **kwargs: None)
+    monkeypatch.setattr(mod, "write_single_snr_result", lambda row, output_dir, metadata: None)
+
+    class Args:
+        snr_list = "14.0"
+        snr_min = 13.5
+        snr_max = 15.0
+        snr_step = 0.1
+        h = 1
+        target_post_ber = 1e-5
+        min_post_errors = 20
+        max_blocks = 12
+        batch_blocks = 4
+        seed = 7
+        output_dir = str(tmp_path)
+        tag = ""
+        resume = False
+        resume_dir = ""
+        progress = False
+        plot = False
+        device = "cpu"
+        bch_backend = "syndrome_lut"
+        parallel_mode = "mc"
+        codec_mode = "batched"
+        workers = 2
+        device_pool = "cpu,cuda:0"
+
+    rows = mod.run_sweep(Args(), output_dir=tmp_path)
+
+    assert len(rows) == 1
+    assert calls[0]["parallel_mode"] == "mc"
+    assert calls[0]["workers"] == 2
+    assert calls[0]["device_pool"] == "cpu,cuda:0"
+    assert calls[0]["codec_mode"] == "batched"

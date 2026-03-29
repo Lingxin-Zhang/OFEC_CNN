@@ -181,3 +181,42 @@ def test_window_ready_count(cfg: OFECConfig, ebch: EBCH256_239) -> None:
     for c in cycle_results:
         if c.window_ready:
             assert c.output_block is not None
+
+
+def test_batched_decoder_matches_serial_reference(cfg: OFECConfig, ebch: EBCH256_239) -> None:
+    """批处理 decoder 路径在同一输入流上应与串行参考路径一致。"""
+    H = 2
+    encoder = OFECSingleEncoder(ebch=ebch, config=cfg, execution_mode="serial")
+    tx = build_tx_blocks(encoder, num_blocks=10 * H + 5, seed=20260328)
+    rx = [flip_positions(block, [idx % 100, (idx % 100) + 11]) for idx, block in enumerate(tx[:4])] + tx[4:]
+
+    serial_decoder = OFECSingleWindowedHIHODecoder(
+        ebch=ebch,
+        hard_iterations=H,
+        config=cfg,
+        execution_mode="serial",
+    )
+    batched_decoder = OFECSingleWindowedHIHODecoder(
+        ebch=ebch,
+        hard_iterations=H,
+        config=cfg,
+        execution_mode="batched",
+    )
+
+    serial_decoded, serial_cycles = serial_decoder.decode_stream(rx)
+    batched_decoded, batched_cycles = batched_decoder.decode_stream(rx)
+
+    assert len(serial_decoded) == len(batched_decoded)
+    for serial_block, batched_block in zip(serial_decoded, batched_decoded):
+        assert np.array_equal(serial_block, batched_block)
+
+    assert len(serial_cycles) == len(batched_cycles)
+    for serial_cycle, batched_cycle in zip(serial_cycles, batched_cycles):
+        assert serial_cycle.window_ready == batched_cycle.window_ready
+        if serial_cycle.output_block is None:
+            assert batched_cycle.output_block is None
+        else:
+            assert np.array_equal(serial_cycle.output_block, batched_cycle.output_block)
+        assert len(serial_cycle.stage_stats) == len(batched_cycle.stage_stats)
+        for serial_stage, batched_stage in zip(serial_cycle.stage_stats, batched_cycle.stage_stats):
+            assert serial_stage == batched_stage

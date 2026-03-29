@@ -124,3 +124,44 @@ def test_ten_errors_decode_failure(ebch: EBCH256_239) -> None:
         assert result.total_error_estimate is not None and result.total_error_estimate > 0
     else:
         assert result.status == EBCHStatus.DECODE_FAILURE
+
+
+def test_batch_encode_matches_single_reference() -> None:
+    """批量 encode 应逐条等价于单条 encode。"""
+    rng = np.random.default_rng(20260328)
+    ebch = EBCH256_239(t=2, backend="syndrome_lut")
+    info_batch = rng.integers(0, 2, size=(8, 239), dtype=np.int32)
+
+    batch_words = ebch.encode_many(info_batch)
+    single_words = np.stack([ebch.encode(info) for info in info_batch], axis=0)
+
+    assert batch_words.shape == (8, 256)
+    assert np.array_equal(batch_words, single_words)
+
+
+def test_batch_decode_matches_single_reference() -> None:
+    """批量 decode 应逐条等价于单条 decode。"""
+    rng = np.random.default_rng(20260328)
+    ebch = EBCH256_239(t=2, backend="syndrome_lut")
+    info_batch = rng.integers(0, 2, size=(6, 239), dtype=np.int32)
+    codewords = ebch.encode_many(info_batch)
+    corrupt = codewords.copy()
+    corrupt[1, 7] ^= 1
+    corrupt[2, 9] ^= 1
+    corrupt[2, 100] ^= 1
+    corrupt[3, 1] ^= 1
+    corrupt[3, 70] ^= 1
+    corrupt[3, 140] ^= 1
+    corrupt[4, 255] ^= 1
+
+    batch_results = ebch.decode_many(corrupt)
+    single_results = [ebch.decode(word) for word in corrupt]
+
+    assert len(batch_results) == len(single_results)
+    for batch_result, single_result in zip(batch_results, single_results):
+        assert batch_result.status == single_result.status
+        assert batch_result.bch_error_indicator == single_result.bch_error_indicator
+        assert batch_result.parity_flip == single_result.parity_flip
+        assert batch_result.total_error_estimate == single_result.total_error_estimate
+        assert np.array_equal(batch_result.word, single_result.word)
+        assert np.array_equal(batch_result.error_location, single_result.error_location)

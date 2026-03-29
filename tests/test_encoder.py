@@ -87,3 +87,16 @@ def test_encoder_block_index_increments(ebch: EBCH256_239) -> None:
     for expected_idx in range(1, 4):
         encoder.encode_input_block(np.zeros(3552, dtype=np.int32))
         assert encoder.block_index == expected_idx
+
+
+def test_single_encoder_batched_mode_matches_serial(ebch: EBCH256_239) -> None:
+    """批处理编码路径应与串行参考路径逐块一致。"""
+    serial_encoder = OFECSingleEncoder(ebch, execution_mode="serial")
+    batched_encoder = OFECSingleEncoder(ebch, execution_mode="batched")
+    rng = np.random.default_rng(20260328)
+
+    for _ in range(3):
+        u_block = rng.integers(0, 2, size=3552, dtype=np.int32)
+        serial_out = serial_encoder.encode_input_block(u_block)
+        batched_out = batched_encoder.encode_input_block(u_block)
+        assert np.array_equal(serial_out, batched_out)

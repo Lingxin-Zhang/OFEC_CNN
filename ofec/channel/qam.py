@@ -79,3 +79,19 @@ def demodulate_16qam_hard(rx_symbols: np.ndarray) -> np.ndarray:
         bits_out[4 * i + 2] = (label >> 1) & 1
         bits_out[4 * i + 3] =  label       & 1
     return bits_out
+
+
+def demodulate_16qam_hard_torch(rx_symbols, device: str = "cuda") -> np.ndarray:
+    """Torch-based hard demodulation for optional GPU execution."""
+    import torch
+
+    rx = torch.as_tensor(rx_symbols, dtype=torch.complex128, device=device).reshape(-1)
+    constellation = torch.as_tensor(_SYMBOLS, dtype=torch.complex128, device=device)
+    dist = torch.abs(rx[:, None] - constellation[None, :])
+    nearest = torch.argmin(dist, dim=1).to(dtype=torch.int64)
+    bits = torch.empty(nearest.numel() * 4, dtype=torch.int32, device=device)
+    bits[0::4] = (nearest >> 3) & 1
+    bits[1::4] = (nearest >> 2) & 1
+    bits[2::4] = (nearest >> 1) & 1
+    bits[3::4] = nearest & 1
+    return bits.cpu().numpy()
